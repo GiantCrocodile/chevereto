@@ -9,11 +9,13 @@
  * file that was distributed with this source code.
  */
 
-namespace Chevereto\Legacy\Classes;
+use function Chevere\Router\route;
+use function Chevere\Router\routes;
 
-use PHPMailer\PHPMailer\PHPMailer;
-
-class Mailer extends PHPMailer
-{
-    public $XMailer = ' ';
-}
+return routes(
+    route(
+        '/api/4/users/{idEncoded}/ban',
+        // POST: ,
+        // DELETE: ,
+    ),
+);

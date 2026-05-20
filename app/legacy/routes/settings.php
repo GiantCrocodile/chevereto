@@ -114,8 +114,11 @@ return function (Handler $handler) {
         'api' => 'API',
         'connections' => _s('Connections'),
         'homepage' => _s('Homepage'),
-        'powered' => _s('Powered by'),
+        'powered-by' => _s('Powered by'),
     ];
+    if (! Settings::get('enable_api_user')) {
+        unset($routes['api']);
+    }
     $icons = [
         'account' => 'fas fa-user',
         'profile' => 'fas fa-id-card',
@@ -124,7 +127,7 @@ return function (Handler $handler) {
         'security' => 'fas fa-shield-alt',
         'connections' => 'fas fa-plug',
         'homepage' => 'fas fa-home',
-        'powered' => 'fas fa-power-off',
+        'powered-by' => 'fas fa-power-off',
     ];
     $default_route = 'account';
     $route_homepage = false;
@@ -334,7 +337,7 @@ return function (Handler $handler) {
                     ]);
                     $email_confirm_link = get_public_url(
                         'account/change-email-confirm/?token='
-                        . $hashed_token['public_token_format']
+                        . base64_encode($hashed_token['public_token_format'])
                     );
                     $changed_email_message = _s('An email has been sent to %s with instructions to activate this email', $SAFE_POST['email']);
                     global $theme_mail;
@@ -432,7 +435,7 @@ return function (Handler $handler) {
                         $db->bind(':value', $v);
                         $db->exec();
                     }
-                    if ($db->endTransaction()) {
+                    if ($db->commitTransaction()) {
                         $is_changed = true;
                         foreach ($update_settings as $k => $v) {
                             Settings::setValue($k, $v);
@@ -562,6 +565,11 @@ return function (Handler $handler) {
         $handler::setVar('providers_enabled', $providersEnabled);
     }
     if ($doing === 'api') {
+        if (! Settings::get('enable_api_user')) {
+            $handler->issueError(404);
+
+            return;
+        }
         if (! ApiKey::has(intval($user['id']))) {
             $apiCreated = ApiKey::insert(intval($user['id']));
             $handler::setVar('api_v1_key', $apiCreated);

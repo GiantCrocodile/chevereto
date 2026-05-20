@@ -14,11 +14,16 @@ namespace Chevereto\Legacy;
 use Chevere\Filesystem\FilePhpReturn;
 use Chevere\Parameter\Interfaces\CastInterface;
 use Chevere\Regex\Regex;
+use Chevere\Writer\Interfaces\WriterInterface;
+use Chevere\Writer\NullWriter;
 use Chevere\Writer\StreamWriter;
 use Chevere\Writer\WritersInstance;
 use Chevere\xrDebug\PHP\Xr;
 use Chevere\xrDebug\PHP\XrInstance;
 use Chevereto\Config\Config;
+use Chevereto\Encryption\Decode;
+use Chevereto\Encryption\Encryption;
+use Chevereto\Encryption\Key;
 use Chevereto\Legacy\Classes\AssetStorage;
 use Chevereto\Legacy\Classes\Cache;
 use Chevereto\Legacy\Classes\DB;
@@ -26,7 +31,6 @@ use Chevereto\Legacy\Classes\KeyValue;
 use Chevereto\Legacy\Classes\KeyValueNull;
 use Chevereto\Legacy\Classes\L10n;
 use Chevereto\Legacy\Classes\Login;
-use Chevereto\Legacy\Classes\Mailer;
 use Chevereto\Legacy\Classes\Settings;
 use Chevereto\Legacy\Classes\StorageApis;
 use Chevereto\Legacy\Classes\Upload;
@@ -44,13 +48,20 @@ use Chevereto\Vars\SessionVar;
 use ErrorException;
 use Exception;
 use Intervention\Image\ImageManagerStatic;
+use InvalidArgumentException;
+use IPLib\Factory;
+use JsonException;
 use LogicException;
 use OutOfBoundsException;
 use OverflowException;
 use PDO;
-use PHPMailer\PHPMailer\SMTP;
 use Redis;
 use RuntimeException;
+use Symfony\Component\Mailer\Mailer;
+use Symfony\Component\Mailer\Transport;
+use Symfony\Component\Mime\Address;
+use Symfony\Component\Mime\Email;
+use Symfony\Component\Process\Process;
 use Throwable;
 use function Chevere\Filesystem\filePhpForPath;
 use function Chevere\Message\message;
@@ -85,6 +96,7 @@ use function Chevereto\Legacy\G\starts_with;
 use function Chevereto\Legacy\G\unlinkIfExists;
 use function Chevereto\Vars\cookie;
 use function Chevereto\Vars\env;
+use function Chevereto\Vars\envTrialAware;
 use function Chevereto\Vars\post;
 use function Chevereto\Vars\server;
 use function Chevereto\Vars\session;
@@ -162,6 +174,8 @@ function system_notification_email(array $args = []): void
 
 function send_mail($to, $subject, $body): bool
 {
+    $emailMode = getSetting('email_mode')
+        ?? throw new RuntimeException('Email API not configured', 600);
     $email_from_email = getSetting('email_from_email') ?? 'from@chevereto.internal';
     $email_from_name = getSetting('email_from_name') ?? 'Chevereto';
     $args = ['to', 'subject', 'body'];
@@ -186,55 +200,75 @@ function send_mail($to, $subject, $body): bool
     if (! filter_var($to, FILTER_VALIDATE_EMAIL)) {
         throw new Exception('Invalid to email', 100);
     }
-    $writer = new StreamWriter(streamFor('php://temp', 'r+'));
     $body = trim($body);
-    $mail = new Mailer();
-    $mail->SMTPDebug = SMTP::DEBUG_SERVER;
-    $mail->Debugoutput = function ($str, $level) use ($writer) {
-        $writer->write("{$str} \n");
-    };
-    $alt_body = $mail->html2text($body);
-    $mail->CharSet = 'UTF-8';
-    if (getSetting('email_mode') === 'smtp') {
-        $mail->isSMTP();
-        $mail->Username = getSetting('email_smtp_server_username') ?? '';
-        $mail->Password = getSetting('email_smtp_server_password') ?? '';
-        $mail->SMTPAuth = $mail->Username !== '' || $mail->Password !== '';
-        $mail->SMTPSecure = in_array(getSetting('email_smtp_server_security'), ['ssl', 'tls'], true)
-            ? getSetting('email_smtp_server_security')
-            : '';
-        $mail->SMTPAutoTLS = in_array(getSetting('email_smtp_server_security'), ['ssl', 'tls'], true);
-        $mail->Port = getSetting('email_smtp_server_port');
-        $mail->Host = getSetting('email_smtp_server');
-    }
-    $mail->Timeout = 30;
-    $mail->Subject = $subject;
-    if ($body !== $alt_body) {
-        $mail->IsHTML(true);
-        $mail->Body = $mail->normalizeBreaks($body);
-        $mail->AltBody = $mail->normalizeBreaks($alt_body);
-    } else {
-        $mail->Body = $body;
-    }
-    $mail->addAddress($to);
+    $alt_body = strip_tags($body);
+    $email = new Email();
+    $email->subject($subject);
+    $email->to($to);
+    $email->from(new Address($from[0], $from[1]));
     if ($reply_to && is_array($reply_to)) {
         foreach ($reply_to as $v) {
-            $mail->addReplyTo($v);
+            $email->addReplyTo($v);
         }
     }
-    $mail->setFrom($from[0], $from[1]);
-    if ($mail->Send()) {
-        return true;
+    if ($body !== $alt_body) {
+        $email->html($body);
+        $email->text($alt_body);
+    } else {
+        $email->text($body);
     }
-    $mailerWrap = "\n----------- MAILER DEBUG -----------\n\n";
-    $error = str_replace('-', '>', $mailerWrap)
-        . $writer->__toString()
-        . str_replace('-', '<', $mailerWrap);
-    writers()->error()
-        ->write($error);
-    xr(mailer: $error);
+    $dsn = match ($emailMode) {
+        'smtp' => (function (): string {
+            $username = urlencode(getSetting('email_smtp_server_username') ?? '');
+            $password = urlencode(getSetting('email_smtp_server_password') ?? '');
+            $host = getSetting('email_smtp_server') ?? 'localhost';
+            $port = getSetting('email_smtp_server_port') ?? 25;
+            $security = getSetting('email_smtp_server_security');
+            $scheme = $security === 'ssl' ? 'smtps' : 'smtp';
+            $auth = ($username !== '' || $password !== '') ? "{$username}:{$password}@" : '';
+            $dsn = "{$scheme}://{$auth}{$host}:{$port}";
+            if ($security === 'tls') {
+                $dsn .= '?encryption=tls';
+            } elseif (! in_array($security, ['ssl', 'tls'], true)) {
+                $dsn .= '?verify_peer=false';
+            }
 
-    throw new Exception($mail->ErrorInfo, 606);
+            return $dsn;
+        })(),
+        'ahasend' => 'ahasend+api://' . urlencode(getSetting('email_ahasend_api_key') ?? '') . '@default',
+        'ses' => 'ses+api://' . urlencode(getSetting('email_ses_access_key') ?? '') . ':' . urlencode(getSetting('email_ses_secret_key') ?? '') . '@default',
+        'azure' => 'azure+api://' . urlencode(getSetting('email_azure_resource_name') ?? '') . ':' . urlencode(getSetting('email_azure_key') ?? '') . '@default',
+        'brevo' => 'brevo+api://' . urlencode(getSetting('email_brevo_api_key') ?? '') . '@default',
+        'infobip' => 'infobip+api://' . urlencode(getSetting('email_infobip_api_key') ?? '') . '@' . urlencode(getSetting('email_infobip_base_url') ?? 'default'),
+        'mailgun' => 'mailgun+api://' . urlencode(getSetting('email_mailgun_api_key') ?? '') . ':' . urlencode(getSetting('email_mailgun_domain') ?? '') . '@default',
+        'mailjet' => 'mailjet+api://' . urlencode(getSetting('email_mailjet_access_key') ?? '') . ':' . urlencode(getSetting('email_mailjet_secret_key') ?? '') . '@default',
+        'mailomat' => 'mailomat+api://' . urlencode(getSetting('email_mailomat_api_key') ?? '') . '@default',
+        'mailpace' => 'mailpace+api://' . urlencode(getSetting('email_mailpace_api_token') ?? '') . '@default',
+        'mailersend' => 'mailersend+api://' . urlencode(getSetting('email_mailersend_api_key') ?? '') . '@default',
+        'mailtrap' => 'mailtrap+api://' . urlencode(getSetting('email_mailtrap_api_token') ?? '') . '@default',
+        'mandrill' => 'mandrill+api://' . urlencode(getSetting('email_mandrill_api_key') ?? '') . '@default',
+        'microsoftgraph' => 'microsoftgraph+api://' . urlencode(getSetting('email_microsoftgraph_client_id') ?? '') . ':' . urlencode(getSetting('email_microsoftgraph_client_secret') ?? '') . '@default?tenantId=' . urlencode(getSetting('email_microsoftgraph_tenant_id') ?? ''),
+        'postal' => 'postal+api://' . urlencode(getSetting('email_postal_api_key') ?? '') . '@' . urlencode(getSetting('email_postal_base_url') ?? 'default'),
+        'postmark' => 'postmark+api://' . urlencode(getSetting('email_postmark_api_token') ?? '') . '@default',
+        'resend' => 'resend+api://' . urlencode(getSetting('email_resend_api_key') ?? '') . '@default',
+        'scaleway' => 'scaleway+api://' . urlencode(getSetting('email_scaleway_project_id') ?? '') . ':' . urlencode(getSetting('email_scaleway_api_key') ?? '') . '@default',
+        'sendgrid' => 'sendgrid+api://' . urlencode(getSetting('email_sendgrid_api_key') ?? '') . '@default',
+        'sweego' => 'sweego+api://' . urlencode(getSetting('email_sweego_api_key') ?? '') . '@default',
+        default => 'sendmail://default',
+    };
+
+    try {
+        $transport = Transport::fromDsn($dsn);
+        $mailer = new Mailer($transport);
+        $mailer->send($email);
+    } catch (\Throwable $e) {
+        writers()->error()->write($e->getMessage());
+        xr(mailer: $e->getMessage(), to: $to, subject: $subject, body: $body);
+
+        throw new Exception($e->getMessage(), 606);
+    }
+
+    return true;
 }
 
 function get_chevereto_version(bool $full = true): string
@@ -379,22 +413,27 @@ function getSystemNotices(): array
                 . '</a>'
             );
     }
-    if (preg_match('/@chevereto\.example/', getSetting('email_from_email'))
-        || preg_match('/@chevereto\.example/', getSetting('email_incoming_email'))
-        || (
-            env()['CHEVERETO_SERVICING'] !== 'server'
-            && empty(getSetting('email_smtp_server'))
-        )
+    $gotoEmailSettings = _s('Go to %emailSettings% to fix this.', [
+        '%emailSettings%' => '<a href="'
+            . get_base_url('dashboard/settings/email')
+            . '"><i class="fas fa-at margin-right-035em"></i>'
+            . _s('%s settings', _s('Email')) . '</a>',
+    ]);
+    if (preg_match('/@chevereto\.internal/', getSetting('email_from_email'))
+        || preg_match('/@chevereto\.internal/', getSetting('email_incoming_email'))
     ) {
         $system_notices[] = _s(
-            "You haven't changed the default email settings. Go to %emailSettings% to fix this.",
-            [
-                '%emailSettings%' => '<a href="'
-                    . get_base_url('dashboard/settings/email')
-                    . '"><i class="fas fa-at margin-right-035em"></i>'
-                    . _s('%s settings', _s('Email')) . '</a>',
-            ]
-        );
+            'You need to change the default email addresses.',
+        )
+        . ' '
+        . $gotoEmailSettings;
+    }
+    if (empty(getSetting('email_mode'))) {
+        $system_notices[] = _s(
+            "There's no email provider configured.",
+        )
+        . ' '
+        . $gotoEmailSettings;
     }
     $minActiveStorages = (int) env()['CHEVERETO_MIN_STORAGES_ACTIVE'];
     $storagesActive = getVariable('storages_active')->nullInt() ?? 0;
@@ -423,7 +462,7 @@ function getSystemNotices(): array
             'You need to configure %s to upload website assets.',
             '<a href="'
             . get_base_url('dashboard/settings/site-storage')
-            . '"><i class="fas fa-hdd margin-right-035em"></i>'
+            . '"><i class="fas fa-warehouse margin-right-035em"></i>'
             . _s('Site storage')
             . '</a>'
         );
@@ -432,32 +471,80 @@ function getSystemNotices(): array
     return $system_notices;
 }
 
+function hash_hmac_token(string $token): string
+{
+    return hash_hmac(
+        'sha256',
+        $token,
+        getVariable('hmac_secret_token')->string()
+    );
+}
+
 function hashed_token_info(string $public_token_format): array
 {
+    // legacy <idEncoded>:<token>:<timestamp>
+    // v4.4.0 <idEncoded>:<token>:<timestamp>:<signature> (signs previous parts)
     $explode = explode(':', $public_token_format);
+    $count = count($explode);
+    if (! in_array($count, [3, 4])) {
+        throw new InvalidArgumentException('Invalid public token format');
+    }
+    $idEncoded = $explode[0];
+    $token = $explode[1];
+    $timestamp = $explode[2];
+    if ($count === 3) {
+        $signature = null;
+        if (version_compare(cheveretoVersionInstalled(), '4.4.0', '>=')) {
+            throw new InvalidArgumentException('Invalid public token format');
+        }
+    } else {
+        $signature = $explode[3];
+    }
 
     return [
-        'id' => decodeID($explode[0]),
-        'id_encoded' => $explode[0],
-        'token' => $explode[1],
+        'id' => decodeID($idEncoded),
+        'id_encoded' => $idEncoded,
+        'token' => $token,
+        'signature' => $signature,
+        'timestamp' => $timestamp,
     ];
 }
 
-function generate_hashed_token(int $id, string $token = ''): array
+/**
+ * @return string id_encoded:token:timestamp:signature (signs concatenation of previous parts)
+ */
+function generate_hashed_token(int $id): array
 {
+    $id_encoded = encodeID((int) $id);
     $token = random_string(random_int(128, 256));
-    $hash = password_hash($token, PASSWORD_BCRYPT);
+    $timestamp = time();
+    $pubToken = [$id_encoded, $token, $timestamp];
+    if (version_compare(cheveretoVersionInstalled(), '4.4.0', '>=')) {
+        $pubToken[] = hash_hmac_token($id_encoded . $token . $timestamp);
+    }
 
     return [
         'token' => $token,
-        'hash' => $hash,
-        'public_token_format' => encodeID((int) $id) . ':' . $token,
+        'hash' => passwordHash($token),
+        'timestamp' => $timestamp,
+        'public_token_format' => implode(':', $pubToken),
     ];
 }
 
 function check_hashed_token(string $hash, string $public_token_format): bool
 {
     $public_token = hashed_token_info($public_token_format);
+    if ($public_token['signature'] === null) {
+        return false;
+    }
+    $generated = hash_hmac_token(
+        $public_token['id_encoded']
+        . $public_token['token']
+        . $public_token['timestamp']
+    );
+    if (! hash_equals($generated, $public_token['signature'])) {
+        throw new Exception('Invalid token signature');
+    }
 
     return password_verify($public_token['token'], $hash);
 }
@@ -1111,18 +1198,172 @@ function loaderHandler(
     $isHttps = strtolower($_server['HTTPS'] ?? '') === 'on'
         || ($_server['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https'
         || preg_match('#https#i', $_server['HTTP_CF_VISITOR'] ?? '');
+    $forwardedHostHeader = $_env['CHEVERETO_HEADER_FORWARDED_HOST'] ?? ENV_DEFAULT['CHEVERETO_HEADER_FORWARDED_HOST'];
+    $forwardedSecretHeader = $_env['CHEVERETO_HEADER_ROUTER_SECRET'] ?? ENV_DEFAULT['CHEVERETO_HEADER_ROUTER_SECRET'];
+    $knownRouterSecret = $_env['CHEVERETO_ROUTER_SECRET'] ?? ENV_DEFAULT['CHEVERETO_ROUTER_SECRET'];
+    $userRouterSecret = $_server[$forwardedSecretHeader] ?? '';
+    if ($knownRouterSecret !== ''
+        && hash_equals($knownRouterSecret, $userRouterSecret)
+    ) {
+        $_server['HTTP_HOST'] = $_server[$forwardedHostHeader] ?? $_server['HTTP_HOST'];
+        $_server['SERVER_NAME'] = $_server[$forwardedHostHeader] ?? $_server['SERVER_NAME'];
+    }
     $envDefault = array_merge(ENV_DEFAULT, [
         'CHEVERETO_HOSTNAME' => $_server['SERVER_NAME'] ?? gethostname(),
         'CHEVERETO_HTTPS' => (string) (int) $isHttps,
         'CHEVERETO_IMAGE_LIBRARY' => IMAGE_LIBRARY,
     ]);
     $envVar = array_merge($envDefault, ENV, $_env);
-    $envVar['CHEVERETO_ID'] = $_env['CHEVERETO_ID']
-        ?? ENV['CHEVERETO_ID']
-        ?? $_server['CHEVERETO_ID']
+    $envVar['CHEVERETO_TENANT'] = $_env['CHEVERETO_TENANT']
+        ?? ENV['CHEVERETO_TENANT']
         ?? '';
-    $envVar['CHEVERETO_ID_HANDLE'] = '';
-        $envVar = array_merge($envVar, array (
+    $envVar['CHEVERETO_TENANT_HANDLE'] = '';
+    $envVar['CHEVERETO_DB_TABLE_ROOT_PREFIX'] = $envVar['CHEVERETO_DB_TABLE_PREFIX'];
+    $envVar['CHEVERETO_CACHE_KEY_ROOT_PREFIX'] = $envVar['CHEVERETO_CACHE_KEY_PREFIX'];
+    $isTenantsApi = false;
+    if ($envVar['CHEVERETO_ENABLE_TENANTS'] === '1' || $envVar['CHEVERETO_TENANT'] !== '') {
+        $redis = new Redis();
+        $redis->connect($envVar['CHEVERETO_CACHE_HOST'], (int) $envVar['CHEVERETO_CACHE_PORT']);
+        if ($envVar['CHEVERETO_CACHE_PASSWORD'] !== '') {
+            $redis->auth($envVar['CHEVERETO_CACHE_PASSWORD']);
+        }
+        $redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP);
+        $lookupNamespace = $envVar['CHEVERETO_CACHE_KEY_PREFIX'] . '_:';
+        if (PHP_SAPI === 'cli') {
+            $websiteId = $envVar['CHEVERETO_TENANT'];
+            if ($websiteId === '') {
+                echo <<<PLAIN
+                Missing CHEVERETO_TENANT context
+
+                PLAIN;
+                exit(255);
+            }
+            /** @var array $websiteOptions */
+            $websiteOptions = $redis->get($lookupNamespace . 'tenant:' . $websiteId) ?: [];
+            $hostname = $websiteOptions['hostname'] ?? '';
+        } else {
+            $hostname = $_server['SERVER_NAME'];
+            $internalHostname = $envVar['CHEVERETO_INTERNAL_HOSTNAME'] ?? '';
+            if (($envVar['CHEVERETO_SERVICING'] ?? '') === 'docker'
+                && (
+                    $hostname === 'host.docker.internal'
+                    || ($internalHostname !== '' && $hostname === $internalHostname)
+                )
+            ) {
+                $hostname = $envVar['CHEVERETO_HOSTNAME'];
+            }
+            $isRootHostname = hash_equals($envVar['CHEVERETO_HOSTNAME'], $hostname)
+                || hash_equals($envVar['CHEVERETO_INTERNAL_HOSTNAME'], $hostname);
+            $isLocalhost = in_array(
+                $hostname,
+                [
+                    'localhost',
+                    '127.0.0.1',
+                    '::1',
+                    $envVar['CHEVERETO_INTERNAL_HOSTNAME'],
+                ],
+                true
+            );
+            $isTenantsApi = ($isRootHostname || $isLocalhost)
+                && str_starts_with(
+                    $_server['REQUEST_URI'],
+                    $envVar['CHEVERETO_HOSTNAME_PATH']
+                        . '_/api/4/',
+                );
+            // CHEVERETO_HOSTNAME_PATH /
+            // REQUEST_URI */_/api/4/
+            if ($isTenantsApi) {
+                $websiteId = '';
+                $websiteOptions = [
+                    'is_enabled' => true,
+                    'env' => null,
+                    'limits' => [],
+                    'hostname' => 'chevereto',
+                ];
+            } else {
+                $websiteId = $redis->get($lookupNamespace . 'hostname:' . $hostname);
+                if ($websiteId === false) {
+                    http_response_code(404);
+                    echo <<<PLAIN
+                    No website defined
+
+                    PLAIN;
+                    exit(255);
+                }
+                /** @var array $websiteOptions */
+                $websiteOptions = $redis->get($lookupNamespace . 'tenant:' . $websiteId) ?: [];
+            }
+        }
+        if ($websiteOptions === []) {
+            http_response_code(404);
+            echo <<<PLAIN
+            No website data
+
+            PLAIN;
+            exit(255);
+        }
+        if (! $websiteOptions['is_enabled']) {
+            http_response_code(403);
+            echo <<<PLAIN
+            Website disabled
+
+            PLAIN;
+            exit(255);
+        }
+        $encryption = new Encryption(
+            new Key($envVar['CHEVERETO_ENCRYPTION_KEY'])
+        );
+        if ($websiteOptions['env'] !== null) {
+            $decode = new Decode($websiteOptions['env']);
+            $websiteOptions['env'] = $encryption
+                ->withNonce($decode->nonce())
+                ->decrypt($decode->cipherText());
+            $websiteOptions['env'] = unserialize($websiteOptions['env']);
+        }
+        $envVar = array_merge(
+            $envVar,
+            $websiteOptions['limits'] ?? [],
+            $websiteOptions['env'] ?? []
+        );
+        $envVar['CHEVERETO_TENANT'] = $websiteId;
+        $envVar['CHEVERETO_TENANT_HANDLE'] = "{$websiteId}_";
+        $envVar['CHEVERETO_HOSTNAME'] = $hostname;
+        if ($websiteId !== '') {
+            $envVar['CHEVERETO_CACHE_KEY_PREFIX'] .= "{$websiteId}:"; // chv:ABC: (tenant)
+            $envVar['CHEVERETO_DB_TABLE_PREFIX'] .= "{$websiteId}_"; // chv_ABC_ (tenant)
+        } else {
+            $envVar['CHEVERETO_CACHE_KEY_PREFIX'] .= '_:'; // chv:_: (global)
+            $envVar['CHEVERETO_DB_TABLE_PREFIX'] .= '_'; // chv__ (global)
+        }
+        if ($envVar['CHEVERETO_SESSION_SAVE_HANDLER'] === 'redis') {
+            // tcp://....prefix=chv:SESSION:
+            $envVar['CHEVERETO_SESSION_SAVE_PATH'] = str_replace(
+                'prefix=chv:',
+                'prefix=' . $envVar['CHEVERETO_CACHE_KEY_PREFIX'],
+                $envVar['CHEVERETO_SESSION_SAVE_PATH']
+            );
+        }
+
+        try {
+            $enforced = json_decode($envVar['CHEVERETO_TENANT_ENFORCED'], true, flags: JSON_THROW_ON_ERROR);
+            if (! is_array($enforced)) {
+                throw new LogicException();
+            }
+        } catch (JsonException) {
+            throw new RuntimeException('Invalid CHEVERETO_TENANT_ENFORCED JSON', 600);
+        }
+        $reEnforced = $isTenantsApi
+            ? []
+            : [
+                'CHEVERETO_TENANTS_API_KEY_SECRET' => '',
+                'CHEVERETO_TENANTS_API_REQUEST_SECRET' => '',
+                'CHEVERETO_TENANTS_API_IP_ALLOW_LIST' => '',
+            ];
+        $envVar = array_merge($envVar, $enforced, $reEnforced, [
+            'CHEVERETO_ENABLE_TENANTS' => '0',
+        ]);
+    }
+    $envVar = array_merge($envVar, array (
       'CHEVERETO_EDITION' => 'free',
       'CHEVERETO_ENABLE_BANNERS' => '0',
       'CHEVERETO_ENABLE_CAPTCHA' => '0',
@@ -1130,7 +1371,6 @@ function loaderHandler(
       'CHEVERETO_ENABLE_COOKIE_COMPLIANCE' => '0',
       'CHEVERETO_ENABLE_EXPOSE_PAID_FEATURES' => '1',
       'CHEVERETO_ENABLE_EXTERNAL_SERVICES' => '0',
-      'CHEVERETO_ENABLE_EXTERNAL_STORAGE_PROVIDERS' => '0',
       'CHEVERETO_ENABLE_FAVICON' => '0',
       'CHEVERETO_ENABLE_FOLLOWERS' => '0',
       'CHEVERETO_ENABLE_FORCE_POWERED_BY_FOOTER' => '1',
@@ -1154,17 +1394,13 @@ function loaderHandler(
       'CHEVERETO_ENABLE_UPLOAD_FLOOD_PROTECTION' => '0',
       'CHEVERETO_ENABLE_UPLOAD_PLUGIN' => '1',
       'CHEVERETO_ENABLE_UPLOAD_WATERMARK' => '0',
-      'CHEVERETO_ENABLE_USERS' => '0',
-      'CHEVERETO_MAX_ADMINS' => '1',
-      'CHEVERETO_MAX_MANAGERS' => '1',
       'CHEVERETO_MAX_PAGES' => '-1',
-      'CHEVERETO_MAX_USERS' => '1',
     ));
     $iniToChevereto = [
         'error_log' => 'CHEVERETO_ERROR_LOG',
         'memory_limit' => 'CHEVERETO_MAX_MEMORY_SIZE',
         'post_max_size' => 'CHEVERETO_MAX_POST_SIZE',
-        // 'max_execution_time' => 'CHEVERETO_MAX_EXECUTION_TIME_SECONDS',
+        // 'max_execution_time' => 'CHEVERETO_MAX_EXECUTION_TIME',
         // 'session.save_handler' => 'CHEVERETO_SESSION_SAVE_HANDLER',
         // 'session.save_path' => 'CHEVERETO_SESSION_SAVE_PATH',
         // 'upload_max_filesize' => 'CHEVERETO_MAX_UPLOAD_FILE_SIZE', // INI_PERDIR
@@ -1248,6 +1484,7 @@ function loaderHandler(
         if (env()['CHEVERETO_CACHE_PASSWORD'] !== '') {
             $redis->auth(env()['CHEVERETO_CACHE_PASSWORD']);
         }
+        $redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP);
         $keyValue = new KeyValue(
             $redis,
             env()['CHEVERETO_CACHE_KEY_PREFIX'],
@@ -1260,7 +1497,13 @@ function loaderHandler(
         );
     }
     new Cache($keyValue);
-    if ($_session === []
+    $isAPI = str_starts_with(
+        server()['REQUEST_URI'] ?? '',
+        env()['CHEVERETO_HOSTNAME_PATH']
+            . '/api/',
+    );
+    if (! ($isAPI || $isTenantsApi)
+        && $_session === []
         && session_status() === PHP_SESSION_NONE
         && ACCESS === 'web'
     ) {
@@ -1314,7 +1557,7 @@ function loaderHandler(
         );
     }
     define('HTTP_APP_PROTOCOL', Config::host()->isHttps() ? 'https' : 'http');
-    $httpPort = ! in_array(server()['SERVER_PORT'] ?? '80', ['80', '443'], false)
+    $httpPort = ! in_array(server()['SERVER_PORT'] ?? '80', ['80', '8080', '443'], false)
         ? ':' . server()['SERVER_PORT']
         : '';
     define('URL_APP_PUBLIC', HTTP_APP_PROTOCOL . '://' . Config::host()->hostname() . $httpPort . Config::host()->hostnamePath());
@@ -1660,7 +1903,7 @@ function getCounts(string ...$table): array
     foreach ($table as $subject) {
         $table = DB::getTable($subject);
         $items[] = match ($subject) {
-            'storage' => <<<SQL
+            'storages' => <<<SQL
             (SELECT COUNT(*) FROM `{$table}` WHERE storage_deleted_at IS NULL) AS {$subject}
             SQL,
             default => <<<SQL
@@ -1674,6 +1917,14 @@ function getCounts(string ...$table): array
     SQL;
 
     return DB::queryFetchSingle($query);
+}
+
+function trialAwareLabel(): string
+{
+    return match ('1') {
+        env()['CHEVERETO_TRIAL'] => ' [trial]',
+        default => '',
+    };
 }
 
 function assertMaxCount(string $table): void
@@ -1692,7 +1943,7 @@ function assertMaxCount(string $table): void
             code: 400
         );
     }
-    $maxLimit = (int) (env()[$tablesToEnv[$table]] ?? 0);
+    $maxLimit = (int) (envTrialAware()[$tablesToEnv[$table]] ?? 0);
     if ($maxLimit === 0) {
         return;
     }
@@ -1700,7 +1951,7 @@ function assertMaxCount(string $table): void
     if (($count + 1) > $maxLimit) {
         throw new OverflowException(
             message(
-                'Maximum number of %t% reached (limit %s%).',
+                'Maximum number of %t% reached (limit %s%).' . trialAwareLabel(),
                 t: $table,
                 s: strval($maxLimit),
             ),
@@ -1780,4 +2031,168 @@ function hashFile(string $file): string
 function hashString(string $string): string
 {
     return hash('xxh128', $string);
+}
+
+function getPoweredByRemarks(): array
+{
+    $responsible = match (env()['CHEVERETO_CONTEXT']) {
+        'saas' => _s('operator'),
+        default => _s('owner'),
+    };
+    $termsLink = '<a href="'
+        . get_base_url(Handler::var('page_tos')['url'] ?? '')
+        . '">Terms of Service</a>';
+    $softwareLicenseLink = match (env()['CHEVERETO_EDITION']) {
+        'free' => '<a href="https://www.gnu.org/licenses/agpl-3.0.en.html#license-text">AGPL-3.0 license</a>',
+        default => '<a href="https://chevereto.com/license">Chevereto License</a>',
+    };
+    $websiteName = getSetting('website_name');
+    if (strtolower($websiteName) === 'chevereto') {
+        $websiteName = 'This website';
+    }
+    $provider = match (env()['CHEVERETO_CONTEXT']) {
+        'saas' => [
+            'url' => env()['CHEVERETO_PROVIDER_URL'],
+            'label' => env()['CHEVERETO_PROVIDER_NAME'],
+        ],
+        default => [
+            'url' => get_public_url(),
+            'label' => $websiteName,
+        ],
+    };
+    $providerLink = message(
+        '<a href="{{ url }}">{{ label }}</a>',
+        ...$provider
+    );
+    $about = _s('This service is based on Chevereto %edition edition software licensed under the %license.', [
+        '%edition' => ucfirst(env()['CHEVERETO_EDITION']),
+        '%license' => $softwareLicenseLink,
+    ]);
+    $liability = _s("This website is hosted in a service layer not provided by Chevereto Software, which hereby declare to do not have any control nor access to the management layer of this website and it won't be responsible for this service neither the damages that this service may cause.");
+    $content = _s('File uploads are stored and served from storage facilities provided and managed by the %s of this website.', $responsible);
+    if (env()['CHEVERETO_CONTEXT'] === 'saas') {
+        $about = _s('This service operates using Chevereto %edition edition software licensed under the %license.', [
+            '%edition' => ucfirst(env()['CHEVERETO_EDITION']),
+            '%license' => $softwareLicenseLink,
+        ])
+            . ' '
+            . _s(
+                'Use of this service must comply with (1) The %providerLink provider policies, and (2) The terms indicated at the %termsLink page for this instance.',
+                [
+                    '%providerLink' => $providerLink,
+                    '%termsLink' => $termsLink,
+                ]
+            );
+        $liability = _s('This website is hosted on a service layer provided by %s. Chevereto Software is not responsible for the operation of this service, nor for any damages that may result from its use.', $providerLink);
+    }
+    if (env()['CHEVERETO_ENABLE_LOCAL_STORAGE'] === '0') {
+        $content = _s('File uploads are stored and served using external storage providers configured by the %s of this website.', $responsible)
+            . ' '
+            . _s('%s only hosts the database and application service layer.', $providerLink)
+            . ' '
+            . _s('Neither Chevereto Software nor %s has any control over, or access to, the content stored on these storage providers.', $providerLink);
+    }
+
+    return [
+        $about,
+        $liability,
+        $content,
+    ];
+}
+
+function passwordHash(string $password): string
+{
+    return password_hash($password, PASSWORD_ARGON2ID);
+}
+
+function runAppCommand(
+    string|array $command,
+    array $env,
+    bool $isVerbose = false,
+    WriterInterface $logger = new NullWriter()
+): int {
+    $cliPath = PATH_PUBLIC . 'app/bin/cli';
+    if (is_string($command)) {
+        $command = [$command];
+    }
+    array_unshift($command, $cliPath);
+    $process = new Process($command, null, $env);
+    $exit = $process->run();
+    $commandLine = $process->getCommandLine();
+    if ($env['CHEVERETO_TENANT'] ?? '' !== '') {
+        $commandLine = <<<PLAIN
+        CHEVERETO_TENANT={$env['CHEVERETO_TENANT']} {$commandLine}
+        PLAIN;
+    }
+    $logger->write(
+        <<<PLAIN
+        {$exit}: {$commandLine}
+
+        PLAIN
+    );
+    if ($isVerbose) {
+        $logger->write($process->getOutput());
+        $logger->write($process->getErrorOutput());
+    }
+
+    return $exit;
+}
+function printTable(array $table, string $prefix = ''): void
+{
+    if ($table === []) {
+        return;
+    }
+    $maxLen = 0;
+    foreach (array_keys($table) as $c) {
+        $len = strlen((string) $c);
+        if ($len > $maxLen) {
+            $maxLen = $len;
+        }
+    }
+    foreach ($table as $key => $value) {
+        $keyStr = (string) $key;
+        if (is_array($value)) {
+            printf("{$prefix}%-{$maxLen}s  %s\n", $keyStr, '');
+            printTable($value, $prefix . '  ');
+
+            continue;
+        }
+        if (is_bool($value)) {
+            $value = $value ? 'true' : 'false';
+        } elseif ($value === null) {
+            $value = 'null';
+        } elseif (is_object($value)) {
+            $value = json_encode($value, JSON_PRETTY_PRINT);
+        } elseif (is_array($value)) {
+            $value = json_encode($value, JSON_PRETTY_PRINT);
+        }
+        printf("{$prefix}%-{$maxLen}s  %s\n", $keyStr, (string) $value);
+    }
+}
+
+/**
+ * Checks if the remote IP address is contained within the list of allowed IPs/CIDR ranges.
+ *
+ * @param string $ip The IP address to check (e.g., $_SERVER['REMOTE_ADDR']).
+ * @param string $allowedList A comma-separated string of IPs and CIDRs.
+ * @return bool True if the IP is allowed, false otherwise.
+ */
+function isIpAllowed(string $ip, string $allowedList): bool
+{
+    $address = Factory::parseAddressString($ip);
+    if ($address === null) {
+        return false;
+    }
+    $allowed = array_map('trim', explode(',', $allowedList));
+    foreach ($allowed as $allowedEntry) {
+        $range = Factory::parseRangeString($allowedEntry);
+        if ($range === null) {
+            continue;
+        }
+        if ($range->contains($address)) {
+            return true;
+        }
+    }
+
+    return false;
 }

@@ -3479,6 +3479,9 @@ CHV.fn.user = {
         complete: {
             success: function (XHR) {
                 var response = XHR.responseJSON;
+                PF.fn.growl.call(
+                    PF.fn._s(response.success.message)
+                );
             },
             error: function (XHR) {
                 var response = XHR.responseJSON;
@@ -7109,5 +7112,5 @@ async function hashFile(file) {
     }
     const end = performance.now();
     console.log("hashFile took", (end - start).toFixed(2), "ms");
-    return hasher.digest().toString(16);
+    return hasher.digest().toString(16).padStart(16, '0');
 }

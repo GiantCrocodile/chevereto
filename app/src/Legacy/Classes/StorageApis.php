@@ -16,6 +16,23 @@ use function Chevereto\Vars\env;
 
 final class StorageApis
 {
+    /**
+     * Allowed storage APIs per edition.
+     * Use empty array for "no restrictions" (e.g. pro).
+     */
+    public const EDITION_ALLOWED = [
+        'free' => [8, 1, 9],
+        'lite' => [8, 1, 9],
+        'pro' => [],
+    ];
+
+    /**
+     * Context-based API restrictions. The key is the context (e.g. "saas") and the value is an array of API types that are restricted in that context.
+     */
+    public const CONTEXT_RESTRICTED = [
+        'saas' => [8, 6, 5],
+    ];
+
     private static array $apis = [
         8 => [
             'name' => 'Local',
@@ -99,6 +116,19 @@ final class StorageApis
         }
         if (! (bool) env()['CHEVERETO_ENABLE_LOCAL_STORAGE']) {
             unset($apis[8]);
+        }
+        $restricted = self::CONTEXT_RESTRICTED[env()['CHEVERETO_CONTEXT']] ?? [];
+        foreach ($restricted as $id) {
+            unset($apis[$id]);
+        }
+        $allowed = self::EDITION_ALLOWED[env()['CHEVERETO_EDITION']] ?? [];
+        if ($allowed !== []) {
+            foreach ($apis as $id => &$api) {
+                if (! in_array($id, $allowed, true)) {
+                    $api['disabled'] = true;
+                }
+            }
+            unset($api);
         }
 
         return $apis;
